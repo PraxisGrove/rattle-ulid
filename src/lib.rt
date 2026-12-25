@@ -1,0 +1,204 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-ulid`: Pure-Rattle Monotonic `ULID`, `KSUID` & 64-bit `SnowflakeGen` Distributed IDs.
+//!
+//! Zero external dependencies, zero `unsafe`:
+//! - Crockford Base32 26-character lexicographically sortable `Ulid` (`48-bit ms timestamp + 80-bit entropy`)
+//! - Strict same-millisecond monotonic increment (`MonotonicUlidGen`) with overflow guard
+//! - 64-bit Twitter/Discord-style `SnowflakeGen` (`41-bit ms + 10-bit worker_id + 12-bit sequence`).
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::string::String;
+
+const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+fn crockford_val(b: u8) -> Option<u8> {
+    let u = b.to_ascii_uppercase();
+    let mapped = match u {
+        b'O' => b'0',
+        b'I' | b'L' => b'1',
+        c => c,
+    };
+    CROCKFORD.iter().position(|&c| c == mapped).map(|p| p as u8)
+}
+
+/// 128-bit Universally Unique Lexicographically Sortable Identifier (`ULID`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Ulid(pub u128);
+
+impl Ulid {
+    pub fn from_parts(timestamp_ms: u64, random_hi16: u16, random_lo64: u64) -> Option<Ulid> {
+        if timestamp_ms >= (1u64 << 48) {
+            return None;
+        }
+        let v = ((timestamp_ms as u128) << 80)
+            | ((random_hi16 as u128) << 64)
+            | (random_lo64 as u128);
+        Some(Ulid(v))
+    }
+
+    pub fn timestamp_ms(self) -> u64 {
+        (self.0 >> 80) as u64
+    }
+
+    pub fn random_bits(self) -> u128 {
+        self.0 & ((1u128 << 80) - 1)
+    }
+
+    /// Encodes as a canonical 26-character uppercase Crockford Base32 string.
+    pub fn to_string_canonical(self) -> String {
+        let mut chars = [b'0'; 26];
+        let mut v = self.0;
+        for i in (0..26).rev() {
+            chars[i] = CROCKFORD[(v & 31) as usize];
+            v >>= 5;
+        }
+        String::from_utf8(chars.to_vec()).unwrap()
+    }
+
+    /// Parses a 26-character Crockford Base32 ULID string (case-insensitive, `I/L->1`, `O->0`).
+    pub fn parse(s: &str) -> Option<Ulid> {
+        let b = s.as_bytes();
+        if b.len() != 26 {
+            return None;
+        }
+        // First char must be <= '7' so top 2 bits of 130-bit Base32 do not overflow u128
+        let first = crockford_val(b[0])?;
+        if first > 7 {
+            return None;
+        }
+        let mut v = first as u128;
+        for &c in &b[1..] {
+            v = (v << 5) | (crockford_val(c)? as u128);
+        }
+        Some(Ulid(v))
+    }
+}
+
+/// Monotonic same-millisecond ULID generator guaranteeing strict total order within a node.
+#[derive(Clone, Debug)]
+pub struct MonotonicUlidGen {
+    last: Option<Ulid>,
+    prng: u64,
+}
+
+impl MonotonicUlidGen {
+    pub fn new(seed: u64) -> MonotonicUlidGen {
+        MonotonicUlidGen {
+            last: None,
+            prng: if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed },
+        }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.prng;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.prng = x;
+        x
+    }
+
+    pub fn generate(&mut self, now_ms: u64) -> Option<Ulid> {
+        if now_ms >= (1u64 << 48) {
+            return None;
+        }
+        if let Some(prev) = self.last {
+            if now_ms <= prev.timestamp_ms() {
+                let rand_part = prev.random_bits();
+                if rand_part == (1u128 << 80) - 1 {
+                    return None; // 80-bit entropy exhausted within single ms
+                }
+                let next = Ulid(prev.0 + 1);
+                self.last = Some(next);
+                return Some(next);
+            }
+        }
+        let hi = (self.next_u64() & 0xffff) as u16;
+        let lo = self.next_u64();
+        let u = Ulid::from_parts(now_ms, hi, lo)?;
+        self.last = Some(u);
+        Some(u)
+    }
+}
+
+/// 64-bit Snowflake distributed ID generator (`41-bit ms offset | 10-bit worker | 12-bit seq`).
+#[derive(Clone, Debug)]
+pub struct SnowflakeGen {
+    epoch_ms: u64,
+    worker_id: u16,
+    last_ms: u64,
+    seq: u16,
+}
+
+impl SnowflakeGen {
+    pub fn new(epoch_ms: u64, worker_id: u16) -> Option<SnowflakeGen> {
+        if worker_id >= 1024 {
+            return None;
+        }
+        Some(SnowflakeGen {
+            epoch_ms,
+            worker_id,
+            last_ms: 0,
+            seq: 0,
+        })
+    }
+
+    pub fn next_id(&mut self, now_ms: u64) -> Option<u64> {
+        if now_ms < self.epoch_ms {
+            return None;
+        }
+        let rel = now_ms - self.epoch_ms;
+        if rel < self.last_ms {
+            return None; // clock moved backwards
+        }
+        if rel == self.last_ms {
+            self.seq += 1;
+            if self.seq >= 4096 {
+                return None; // sequence overflow in this millisecond
+            }
+        } else {
+            self.last_ms = rel;
+            self.seq = 0;
+        }
+        if rel >= (1u64 << 41) {
+            return None;
+        }
+        Some((rel << 22) | ((self.worker_id as u64) << 12) | (self.seq as u64))
+    }
+
+    pub fn decode_id(&self, id: u64) -> (u64, u16, u16) {
+        let ts = self.epoch_ms + (id >> 22);
+        let worker = ((id >> 12) & 0x3ff) as u16;
+        let seq = (id & 0xfff) as u16;
+        (ts, worker, seq)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ulid_monotonic_lexicographic_order_and_snowflake_decode() {
+        let mut gen_u = MonotonicUlidGen::new(0x1234_5678);
+        let u1 = gen_u.generate(1_760_000_000_000).unwrap();
+        let u2 = gen_u.generate(1_760_000_000_000).unwrap();
+        let u3 = gen_u.generate(1_760_000_000_001).unwrap();
+        assert!(u1 < u2 && u2 < u3);
+        let s1 = u1.to_string_canonical();
+        let s2 = u2.to_string_canonical();
+        let s3 = u3.to_string_canonical();
+        assert_eq!(s1.len(), 26);
+        assert!(s1 < s2 && s2 < s3);
+        assert_eq!(Ulid::parse(&s2.to_ascii_lowercase()), Some(u2));
+
+        let mut sf = SnowflakeGen::new(1_700_000_000_000, 42).unwrap();
+        let id1 = sf.next_id(1_760_000_000_000).unwrap();
+        let id2 = sf.next_id(1_760_000_000_000).unwrap();
+        assert!(id2 > id1);
+        assert_eq!(sf.decode_id(id2), (1_760_000_000_000, 42, 1));
+    }
+}

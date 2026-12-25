@@ -1,0 +1,6 @@
+{
+  "name": "rattle_ulid_formal",
+  "mounts": {
+    "std": "../.antt-std"
+  }
+}
